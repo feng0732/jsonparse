@@ -51,6 +51,14 @@ var TAB =             "\t".charCodeAt(0);
 
 var STRING_BUFFER_SIZE = 64 * 1024;
 
+// Strict JSON number grammar (RFC 8259, section 6). Used by end() to tell a
+// number that is complete at end of input from one that was truncated in the
+// middle (e.g. "-", "12.", "1e", "1E+").
+var COMPLETE_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+function isCompleteNumberText(text) {
+  return typeof text === "string" && COMPLETE_NUMBER.test(text);
+}
+
 function alloc(size) {
   return Buffer.alloc ? Buffer.alloc(size) : new Buffer(size);
 }
@@ -75,6 +83,10 @@ function Parser() {
 
   // Stream offset
   this.offset = -1;
+
+  // Set by end() once the caller signals that no more input is coming.
+  // end() is terminal and idempotent; write() is rejected afterwards.
+  this.ended = false;
 }
 
 // Slow code to string converter (only used when throwing syntax errors)
@@ -129,6 +141,13 @@ proto.appendStringBuf = function (buf, start, end) {
   this.stringBufferOffset += size;
 };
 proto.write = function (buffer) {
+  if (this.ended) {
+    // end() was already called: the input is closed and further chunks have
+    // no defined place in the parse. Route through the normal error channel
+    // (the default onError throws) and mark the tokenizer stopped.
+    this.tState = STOP;
+    return this.onError(new Error("Cannot write after end of input"));
+  }
   if (typeof buffer === "string") buffer = new Buffer(buffer);
   var n;
   for (var i = 0, l = buffer.length; i < l; i++) {
@@ -264,14 +283,10 @@ proto.write = function (buffer) {
             this.tState = NUMBER3;
             break;
           default:
-            this.tState = START;
-            var error = this.numberReviver(this.string);
-            if (error){
-              return error;
+            var numberError = this.finalizeNumber();
+            if (numberError){
+              return numberError;
             }
-
-            this.offset += this.string.length - 1;
-            this.string = undefined;
             i--;
             break;
         }
@@ -308,6 +323,68 @@ proto.write = function (buffer) {
     }
   }
 };
+
+// Finalize the number accumulated in this.string through the configured
+// numberReviver. This is the shared tail of the NUMBER tokenizer branch:
+// reset the tokenizer to START first (so the reviver's token events see a
+// clean boundary), run the reviver (which emits NUMBER, or STRING for unsafe
+// integer text), and account for the number's bytes in the stream offset.
+// Returns any error reported by the reviver, mirroring the write() path.
+proto.finalizeNumber = function () {
+  this.tState = START;
+  var error = this.numberReviver(this.string);
+  if (error) {
+    return error;
+  }
+
+  this.offset += this.string.length - 1;
+  this.string = undefined;
+};
+
+// Signal that no more input will be written.
+//
+// A number is only known to be complete when a byte that cannot be part of
+// it arrives, so a complete root number (or a number at the tail of a
+// container) left pending at end of input is finalized here and delivered
+// through the usual onValue path exactly once. Input that stops inside a
+// string, escape, literal, number or an unclosed object/array is reported as
+// an "Unexpected end of input" error via onError. Empty input and input
+// ending between complete top-level values are accepted without error.
+//
+// end() is terminal and idempotent: repeated calls are no-ops, so values
+// already delivered (including the one flushed by the first end()) are never
+// emitted again and onError is never reported twice. After end(), further
+// write() calls are rejected through onError instead of mutating the state.
+proto.end = function () {
+  if (this.ended) {
+    return;
+  }
+  this.ended = true;
+
+  // Flush a number still open at EOF. Only grammatically complete number
+  // text is delivered; truncated number prefixes are incomplete input.
+  if (this.tState === NUMBER1 || this.tState === NUMBER3) {
+    if (isCompleteNumberText(this.string)) {
+      var numberError = this.finalizeNumber();
+      if (numberError) {
+        return numberError;
+      }
+    } else {
+      this.tState = STOP;
+      return this.onError(new Error("Unexpected end of input"));
+    }
+  }
+
+  // Still inside a token (keyword, string, unicode escape or split UTF-8
+  // sequence), or tokenizer is back at START while the parser stack still
+  // holds an unclosed object/array.
+  if (this.tState !== STOP &&
+      (this.tState !== START || this.stack.length > 0)) {
+    this.tState = STOP;
+    this.onError(new Error("Unexpected end of input"));
+  }
+};
+
 proto.onToken = function (token, value) {
   // Override this to get events
 };

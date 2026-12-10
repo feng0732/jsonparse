@@ -55,7 +55,7 @@ function alloc(size) {
   return Buffer.alloc ? Buffer.alloc(size) : new Buffer(size);
 }
 
-function Parser() {
+function Parser(options) {
   this.tState = START;
   this.value = undefined;
 
@@ -75,6 +75,17 @@ function Parser() {
 
   // Stream offset
   this.offset = -1;
+
+  // Path-projection mode.  When null (the default) the parser builds the
+  // complete document tree exactly as before.  When configured with path
+  // specifications, only matched values are delivered and unmatched subtrees
+  // are discarded without materializing them.
+  this._pj = null;
+  this.pjState = VALUE;
+  this.pjStack = [];
+  if (options !== undefined) {
+    this.configureProjection(options);
+  }
 }
 
 // Slow code to string converter (only used when throwing syntax errors)
@@ -160,16 +171,20 @@ proto.write = function (buffer) {
       }
     }else if (this.tState === STRING1){ // After open quote
       n = buffer[i]; // get current byte from buffer
-      // check for carry over of a multi byte char split between data chunks
-      // & fill temp buffer it with start of this data chunk up to the boundary limit set in the last iteration
+      // Carry over a multi-byte UTF-8 sequence split between data chunks.
+      // Each loop iteration consumes exactly one stream byte, staging it into
+      // the sequence's temp buffer; the sequence is appended once its last
+      // byte arrives.  This tolerates splits into arbitrarily small chunks
+      // (including one byte per write), unlike a bulk copy that assumed the
+      // whole remainder of the sequence was present in the next chunk.
       if (this.bytes_remaining > 0) {
-        for (var j = 0; j < this.bytes_remaining; j++) {
-          this.temp_buffs[this.bytes_in_sequence][this.bytes_in_sequence - this.bytes_remaining + j] = buffer[j];
+        var utf8Collected = this.bytes_in_sequence - this.bytes_remaining;
+        this.temp_buffs[this.bytes_in_sequence][utf8Collected] = n;
+        this.bytes_remaining--;
+        if (this.bytes_remaining === 0) {
+          this.appendStringBuf(this.temp_buffs[this.bytes_in_sequence]);
+          this.bytes_in_sequence = 0;
         }
-
-        this.appendStringBuf(this.temp_buffs[this.bytes_in_sequence]);
-        this.bytes_in_sequence = this.bytes_remaining = 0;
-        i = i + j - 1;
       } else if (this.bytes_remaining === 0 && n >= 128) { // else if no remainder bytes carried over, parse multi byte (>=128) chars one at a time
         if (n <= 193 || n > 244) {
           return this.onError(new Error("Invalid UTF-8 character at position " + i + " in state " + Parser.toknam(this.tState)));
@@ -308,6 +323,22 @@ proto.write = function (buffer) {
     }
   }
 };
+// Signal the end of the input stream.  The byte tokenizer finalizes a number
+// only when the byte following it is processed (the first non-number byte
+// acts as its terminator), so a number that is the final token of the whole
+// document (for example a bare root number) would otherwise never be
+// delivered.  Call once after the last write(); documents ending in `}`,
+// `]`, a closing quote or a complete keyword already terminate themselves.
+proto.end = function () {
+  if (this.tState === NUMBER1 || this.tState === NUMBER3) {
+    var text = this.string;
+    this.tState = START;
+    var error = this.numberReviver(text);
+    if (error) { return error; }
+    this.string = undefined;
+  }
+  return this;
+};
 proto.onToken = function (token, value) {
   // Override this to get events
 };
@@ -335,7 +366,14 @@ proto.emit = function (value) {
 proto.onValue = function (value) {
   // Override me
 };
-proto.onToken = function (token, value) {
+proto.onPath = function (path, value, pathString, segments) {
+  // Override me in path-projection mode.  `path` is a plain array of object
+  // keys (strings) and array indices (numbers); the third argument is the
+  // canonical "$.a[0].b" form and the fourth is the same segment array.
+  // In projection mode `onValue(value, path)` is also invoked for every
+  // match and `this.path` holds the segment array.
+};
+proto.treeToken = function (token, value) {
   if(this.state === VALUE){
     if(token === STRING || token === NUMBER || token === TRUE || token === FALSE || token === NULL){
       if (this.value) {
@@ -403,6 +441,603 @@ proto.onToken = function (token, value) {
     return this.parseError(token, value);
   }
 };
+
+// Dispatch token events to the path-projection engine when projection is
+// configured, otherwise to the original full-document tree grammar.  Users
+// may still replace `p.onToken` with their own raw-token handler after
+// construction, which takes precedence exactly as in previous releases.
+proto.onToken = function (token, value) {
+  if (!this._pj) {
+    // Allow configuration after construction via `p.paths = [...]` or
+    // `p.projection = [...]` (the constructor option path is the normal
+    // route).
+    var configured = this.paths != null ? this.paths : this.projection;
+    if (configured != null) {
+      this.configureProjection({ paths: configured, match: this.match });
+    }
+  }
+  if (this._pj) {
+    return this.projectionToken(token, value);
+  }
+  return this.treeToken(token, value);
+};
+
+// ===========================================================================
+// Path projection mode
+//
+// A path is an ordered list of segments: object keys are strings, array
+// indices are numbers, and the single-segment wildcard `*` matches either.
+// Path specifications accepted by configureProjection:
+//   * a path string:        "a.b", "a[0].b", "a[*].id", "$.a.b", "$" (root)
+//   * a segment array:      ["a", 0, "b"]  (the string "*" is a wildcard)
+//   * a predicate function: function (segments) { ... }
+//   * a RegExp tested against the canonical "$.a[0]" path string
+//   * an array of any of the above (the requested path set)
+//
+// The engine keeps one tiny frame per open container (mode + slot segment +
+// handling kind).  Containers that no requested path can reach are tracked
+// only for bracket/grammar balance and never built.  A container that is
+// itself an exact match is captured with the ordinary tree grammar into a
+// single value which is emitted once (with all overlapping descendant
+// matches) when the container closes.  Retained parser state is therefore
+// O(current nesting depth + the largest single captured value).
+// ===========================================================================
+
+// Internal matcher marker for a wildcard segment (distinct from the literal
+// object key "*", which compiles to the plain string "*").
+var PJ_WILDCARD = { pjWildcard: true };
+
+function pjWildcard(m) { return m === PJ_WILDCARD; }
+
+// Parse a path string into an array of compiled segment matchers.
+function parsePathString(spec) {
+  var s = String(spec);
+  var i = 0;
+  var n = s.length;
+  var out = [];
+
+  // Optional leading JSONPath root marker "$" (and the dot that follows it).
+  if (s.charAt(0) === "$") {
+    i = 1;
+    if (s.charAt(i) === ".") { i++; }
+  }
+
+  while (i < n) {
+    var ch = s.charAt(i);
+
+    if (ch === ".") {
+      i++;
+      var start = i;
+      while (i < n && s.charAt(i) !== "." && s.charAt(i) !== "[") { i++; }
+      var seg = s.slice(start, i);
+      if (seg === "*") { out.push(PJ_WILDCARD); }
+      else if (seg.length) { out.push(seg); }
+    } else if (ch === "[") {
+      i++;
+      if (s.charAt(i) === "*" && s.charAt(i + 1) === "]") {
+        out.push(PJ_WILDCARD);
+        i += 2;
+      } else if (s.charAt(i) === '"' || s.charAt(i) === "'") {
+        var quote = s.charAt(i);
+        i++;
+        var buf = "";
+        while (i < n && s.charAt(i) !== quote) {
+          var c = s.charAt(i);
+          if (c === "\\" && i + 1 < n) {
+            var e = s.charAt(i + 1);
+            if (e === "u" && i + 5 < n) {
+              buf += String.fromCharCode(parseInt(s.slice(i + 2, i + 6), 16));
+              i += 6;
+              continue;
+            }
+            var escapes = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f",
+                            "/": "/", "\\": "\\", '"': '"', "'": "'" };
+            buf += Object.prototype.hasOwnProperty.call(escapes, e) ? escapes[e] : e;
+            i += 2;
+          } else {
+            buf += c;
+            i++;
+          }
+        }
+        if (s.charAt(i) !== quote) {
+          throw new Error("Unterminated quoted path segment in " + spec);
+        }
+        i++; // closing quote
+        if (s.charAt(i) !== "]") {
+          throw new Error("Missing closing ] in path " + spec);
+        }
+        i++; // closing bracket
+        out.push(buf);
+      } else {
+        var j = i;
+        while (j < n && s.charAt(j) !== "]") { j++; }
+        if (j >= n) { throw new Error("Missing closing ] in path " + spec); }
+        var raw = s.slice(i, j);
+        if (/^[0-9]+$/.test(raw)) {
+          out.push(parseInt(raw, 10));
+        } else if (raw === "*") {
+          out.push(PJ_WILDCARD);
+        } else {
+          out.push(raw);
+        }
+        i = j + 1;
+      }
+    } else {
+      // Bare leading segment, e.g. "a.b" without a leading dot/$.
+      var bareStart = i;
+      while (i < n && s.charAt(i) !== "." && s.charAt(i) !== "[") { i++; }
+      var bare = s.slice(bareStart, i);
+      if (bare === "*") { out.push(PJ_WILDCARD); }
+      else if (bare.length) { out.push(bare); }
+    }
+  }
+  return out;
+}
+
+// Render a runtime segment path (strings for keys, numbers for indices).
+function formatPath(path, style) {
+  var s = style === "jsonpath" ? "$" : "";
+  for (var i = 0; i < path.length; i++) {
+    var seg = path[i];
+    if (typeof seg === "number") {
+      s += "[" + seg + "]";
+    } else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(seg)) {
+      if (s === "") { s = seg; }
+      else { s += "." + seg; }
+    } else {
+      var quoted = String(seg).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      s += '["' + quoted + '"]';
+    }
+  }
+  return s;
+}
+
+function compileSpecs(specs) {
+  var patterns = [];
+  var predicates = [];
+  for (var k = 0; k < specs.length; k++) {
+    var spec = specs[k];
+    if (typeof spec === "function") {
+      predicates.push(spec);
+    } else if (spec instanceof RegExp) {
+      (function (re) {
+        predicates.push(function (segments) {
+          return re.test(formatPath(segments, "jsonpath"));
+        });
+      })(spec);
+    } else if (Array.isArray(spec)) {
+      patterns.push(spec.map(function (seg) {
+        if (seg === PJ_WILDCARD || seg === Parser.WILDCARD || seg === "*") {
+          return PJ_WILDCARD;
+        }
+        return seg;
+      }));
+    } else {
+      patterns.push(parsePathString(spec));
+    }
+  }
+  return { patterns: patterns, predicates: predicates };
+}
+
+// Normalize the many accepted constructor/config shapes into a matcher.
+// Returns null when no projection was requested (full-document mode).
+function compileProjection(options) {
+  if (options == null) { return null; }
+  var specs;
+  var pathFormat = "array";
+  var onPath = null;
+
+  if (typeof options === "string" || Array.isArray(options) ||
+      typeof options === "function" || options instanceof RegExp) {
+    // Positional shorthand: one path specification (a segment array is a
+    // single path, e.g. ["a", 0] means a -> 0).
+    specs = [options];
+  } else if (typeof options === "object") {
+    if (options.pathFormat) { pathFormat = options.pathFormat; }
+    if (typeof options.onPath === "function") { onPath = options.onPath; }
+
+    var raw = options.paths;
+    if (raw == null) {
+      raw = options.path != null ? options.path : options.projection;
+    }
+    if (raw == null) {
+      if (typeof options.match === "function") {
+        specs = [options.match];
+      } else {
+        return null;
+      }
+    } else {
+      specs = Array.isArray(raw) ? raw : [raw];
+    }
+    if (typeof options.match === "function" &&
+        (!Array.isArray(raw) || raw.indexOf(options.match) === -1)) {
+      specs.push(options.match);
+    }
+  } else {
+    return null;
+  }
+
+  var compiled = compileSpecs(specs);
+  compiled.pathFormat = pathFormat;
+  compiled.onPath = onPath;
+  compiled.specs = specs;
+  return compiled;
+}
+
+function segmentMatches(matcher, actual) {
+  if (pjWildcard(matcher)) { return true; }
+  return matcher === actual;
+}
+
+// Does any requested path match the given absolute runtime path exactly?
+function pathMatches(pj, path) {
+  var i, j, p;
+  for (i = 0; i < pj.patterns.length; i++) {
+    p = pj.patterns[i];
+    if (p.length !== path.length) { continue; }
+    var ok = true;
+    for (j = 0; j < p.length; j++) {
+      if (!segmentMatches(p[j], path[j])) { ok = false; break; }
+    }
+    if (ok) { return true; }
+  }
+  for (i = 0; i < pj.predicates.length; i++) {
+    if (pj.predicates[i](path.slice())) { return true; }
+  }
+  return false;
+}
+
+// Could a requested path match this container itself or one of its
+// descendants?  Used to decide whether a subtree must be tracked at all.
+// Custom predicates can inspect arbitrary paths, so they force full tracking.
+function pathCanLead(pj, path) {
+  var i, j, p;
+  for (i = 0; i < pj.patterns.length; i++) {
+    p = pj.patterns[i];
+    if (p.length <= path.length) { continue; }
+    var ok = true;
+    for (j = 0; j < path.length; j++) {
+      if (!segmentMatches(p[j], path[j])) { ok = false; break; }
+    }
+    if (ok) { return true; }
+  }
+  return pj.predicates.length > 0;
+}
+
+// Minimal tree builder used only for a container that is itself a requested
+// value.  It drives the proven tree grammar with a lightweight context so a
+// matched value is materialized exactly as JSON.parse would produce it.
+function CaptureBuilder(parser) {
+  this.state = VALUE;
+  this.value = undefined;
+  this.key = undefined;
+  this.mode = undefined;
+  this.stack = [];
+  this.root = undefined;
+  this.parser = parser;
+}
+// Reuse the grammar's push/pop/emit/parseError machinery.
+CaptureBuilder.prototype = Object.create(Parser.prototype);
+CaptureBuilder.prototype.constructor = CaptureBuilder;
+CaptureBuilder.prototype.token = function (token, value) {
+  Parser.prototype.treeToken.call(this, token, value);
+};
+CaptureBuilder.prototype.onValue = function (value) {
+  // The tree grammar emits every completed node; only the root emission
+  // happens after its frame has been popped (empty stack).
+  if (this.stack.length === 0) { this.root = value; }
+};
+CaptureBuilder.prototype.onError = function (err) {
+  this.parser.onError(err);
+};
+
+proto.configureProjection = function (options) {
+  var pj = compileProjection(options);
+  this._pj = pj;
+  this.pjState = VALUE;
+  this.pjStack = [];
+  if (pj && pj.onPath) { this.onPath = pj.onPath; }
+  return !!pj;
+};
+
+// Replace the requested path set after construction.
+proto.setPaths = function (paths) {
+  return this.configureProjection({ paths: paths });
+};
+
+// Fluent entry point: enable projection on this parser and optionally
+// register the delivery callback, e.g.
+//   var p = new Parser();
+//   p.project(['items[*].id'], function (path, value) { ... });
+//   stream.pipe? ... p.write(chunk)
+proto.project = function (paths, onPath) {
+  this.configureProjection({ paths: paths });
+  if (typeof onPath === "function") { this.onPath = onPath; }
+  return this;
+};
+
+// Add one path specification to an active projection (call before write()).
+proto.addPath = function (spec) {
+  if (!this._pj) {
+    this.configureProjection({ paths: [spec] });
+    return this;
+  }
+  this._pj.specs.push(spec);
+  var recompiled = compileSpecs(this._pj.specs);
+  this._pj.patterns = recompiled.patterns;
+  this._pj.predicates = recompiled.predicates;
+  return this;
+};
+
+proto._pjParseError = function (token, value) {
+  // Report against the projection grammar state for accurate messages.
+  this.state = this.pjState;
+  return this.parseError(token, value);
+};
+
+proto._pjCaptureFrame = function () {
+  for (var i = this.pjStack.length - 1; i >= 0; i--) {
+    if (this.pjStack[i].kind === "capture") { return this.pjStack[i]; }
+  }
+  return null;
+};
+
+// Absolute path of the value currently sitting in the parser's value slot
+// (the scalar about to complete, or the container about to open).
+proto._pjCurrentPath = function () {
+  var stack = this.pjStack;
+  var path = [];
+  var i, f;
+  for (i = 0; i < stack.length; i++) {
+    f = stack[i];
+    if (f.seg !== null && f.seg !== undefined) { path.push(f.seg); }
+  }
+  var top = stack[stack.length - 1];
+  if (top) {
+    path.push(top.mode === OBJECT ? top.key : top.index);
+  }
+  return path;
+};
+
+proto._pjDeliver = function (path, value) {
+  var pj = this._pj;
+  this.path = path;
+
+  var pathArg = path;
+  if (pj.pathFormat === "string") {
+    pathArg = formatPath(path, "dot");
+  } else if (pj.pathFormat === "jsonpath") {
+    pathArg = formatPath(path, "jsonpath");
+  }
+
+  if (typeof this.onPath === "function") {
+    this.onPath(pathArg, value, formatPath(path, "jsonpath"), path);
+  }
+  // Also feed the classic onValue extension point with the explicit path so
+  // consumers built around the original event API keep working.
+  if (typeof this.onValue === "function") {
+    this.onValue(value, path);
+  }
+};
+
+// After a captured container completes, walk the materialized value in
+// post-order (children before parents) and deliver every matching node.
+// This reproduces the parser's natural completion order while keeping the
+// captured subtree as the only retained hit value.
+proto._pjDeliverTree = function (basePath, root) {
+  var self = this;
+  (function walk(path, value) {
+    if (Array.isArray(value)) {
+      for (var i = 0; i < value.length; i++) {
+        walk(path.concat(i), value[i]);
+      }
+    } else if (value !== null && typeof value === "object") {
+      for (var key in value) {
+        if (Object.prototype.hasOwnProperty.call(value, key)) {
+          walk(path.concat(key), value[key]);
+        }
+      }
+    }
+    if (pathMatches(self._pj, path)) {
+      self._pjDeliver(path, value);
+    }
+  })(basePath, root);
+};
+
+proto._pjOpenContainer = function (token, value) {
+  var stack = this.pjStack;
+  var parent = stack[stack.length - 1];
+  var path = this._pjCurrentPath();
+  var isObject = token === LEFT_BRACE;
+  var enclosingCapture = this._pjCaptureFrame();
+
+  // Mirror the classic grammar's stack/key/mode bookkeeping (without
+  // retaining any container values) so onValue-based path derivation and
+  // error reporting behave exactly as in full-document mode.
+  this.stack.push({ value: this.value, key: this.key, mode: this.mode });
+  if (isObject) {
+    this.key = undefined;
+    this.mode = OBJECT;
+    this.state = KEY;
+    this.pjState = KEY;
+  } else {
+    this.key = 0;
+    this.mode = ARRAY;
+    this.state = VALUE;
+    this.pjState = VALUE;
+  }
+
+  var kind;
+  var cap = null;
+  if (enclosingCapture) {
+    // Nested inside a captured hit: the enclosing CaptureBuilder builds it.
+    kind = "inner";
+  } else if (pathMatches(this._pj, path)) {
+    kind = "capture";
+    cap = new CaptureBuilder(this);
+  } else if (pathCanLead(this._pj, path)) {
+    kind = "track";
+  } else {
+    kind = "skip";
+  }
+
+  var frame = {
+    mode: isObject ? OBJECT : ARRAY,
+    seg: path.length ? path[path.length - 1] : null,
+    key: undefined,
+    index: 0,
+    kind: kind,
+    cap: cap,
+    path: path
+  };
+  stack.push(frame);
+
+  // Feed the opening token to the new capture builder (tokens are otherwise
+  // forwarded by projectionToken for frames already inside a capture).
+  if (cap) { cap.token(token, value); }
+};
+
+proto._pjCloseContainer = function () {
+  var stack = this.pjStack;
+  var frame = stack.pop();
+
+  // Restore classic grammar context, mirroring proto.pop minus emission.
+  var parentFrame = this.stack.pop();
+  if (parentFrame) {
+    this.key = parentFrame.key;
+    this.mode = parentFrame.mode;
+  } else {
+    this.key = undefined;
+    this.mode = undefined;
+  }
+
+  var parentPj = stack[stack.length - 1];
+  this.pjState = parentPj ? COMMA : VALUE;
+  this.state = this.pjState;
+
+  if (frame.kind === "capture" && frame.cap) {
+    this._pjDeliverTree(frame.path, frame.cap.root);
+  }
+};
+
+proto.projectionToken = function (token, value) {
+  var stack = this.pjStack;
+
+  // Keep the legacy parser state field in sync so error reporting and
+  // onValue consumers inspecting `this.state` see the same grammar position.
+  this.state = this.pjState;
+
+  // Forward every token belonging to a captured subtree to its builder.
+  var capFrame = this._pjCaptureFrame();
+  if (capFrame) { capFrame.cap.token(token, value); }
+
+  if (this.pjState === VALUE) {
+    if (token === STRING || token === NUMBER || token === TRUE ||
+        token === FALSE || token === NULL) {
+      if (!capFrame) {
+        var path = this._pjCurrentPath();
+        if (pathMatches(this._pj, path)) {
+          this._pjDeliver(path, value);
+        }
+      }
+      // A completed value leaves the current container expecting a comma
+      // or the closing bracket/brace (root values stay in VALUE state).
+      if (stack.length) { this.pjState = COMMA; }
+    } else if (token === LEFT_BRACE || token === LEFT_BRACKET) {
+      this._pjOpenContainer(token, value);
+    } else if (token === RIGHT_BRACE) {
+      if (!stack.length || stack[stack.length - 1].mode !== OBJECT) {
+        return this._pjParseError(token, value);
+      }
+      this._pjCloseContainer();
+    } else if (token === RIGHT_BRACKET) {
+      if (!stack.length || stack[stack.length - 1].mode !== ARRAY) {
+        return this._pjParseError(token, value);
+      }
+      this._pjCloseContainer();
+    } else {
+      return this._pjParseError(token, value);
+    }
+  } else if (this.pjState === KEY) {
+    if (token === STRING) {
+      stack[stack.length - 1].key = value;
+      // Mirror the classic grammar's key slot so the legacy onValue path
+      // derivation (this.stack + this.key) stays accurate in projection mode.
+      this.key = value;
+      this.pjState = COLON;
+    } else if (token === RIGHT_BRACE) {
+      if (!stack.length || stack[stack.length - 1].mode !== OBJECT) {
+        return this._pjParseError(token, value);
+      }
+      this._pjCloseContainer();
+    } else {
+      return this._pjParseError(token, value);
+    }
+  } else if (this.pjState === COLON) {
+    if (token === COLON) {
+      this.pjState = VALUE;
+    } else {
+      return this._pjParseError(token, value);
+    }
+  } else if (this.pjState === COMMA) {
+    var topFrame = stack[stack.length - 1];
+    if (token === COMMA) {
+      if (!topFrame) { return this._pjParseError(token, value); }
+      if (topFrame.mode === ARRAY) {
+        topFrame.index++;
+        // The classic grammar reuses `this.key` as the array index.
+        this.key++;
+        this.pjState = VALUE;
+      } else if (topFrame.mode === OBJECT) {
+        this.pjState = KEY;
+      } else {
+        return this._pjParseError(token, value);
+      }
+    } else if ((token === RIGHT_BRACKET && topFrame && topFrame.mode === ARRAY) ||
+               (token === RIGHT_BRACE && topFrame && topFrame.mode === OBJECT)) {
+      this._pjCloseContainer();
+    } else {
+      return this._pjParseError(token, value);
+    }
+  } else {
+    return this._pjParseError(token, value);
+  }
+};
+
+// Convenience helper: project a complete input (string, Buffer, or an array
+// of chunks) against `paths` and return the ordered [[pathSegments, value],
+// ...] events.  `paths` uses the same specification forms as the Parser
+// constructor option (an array of specs; a single spec may be passed too).
+Parser.project = function (input, paths, onMatch) {
+  var parser = new Parser({ paths: paths });
+  var events = [];
+  parser.onPath = function (path, value) {
+    var event = [path, value];
+    events.push(event);
+    if (typeof onMatch === "function") { onMatch(path, value); }
+  };
+  var chunks;
+  if (input == null) {
+    chunks = [];
+  } else if (Array.isArray(input)) {
+    chunks = input;
+  } else {
+    chunks = [input];
+  }
+  for (var i = 0; i < chunks.length; i++) {
+    parser.write(chunks[i]);
+  }
+  parser.end();
+  return events;
+};
+
+// Path helpers for users building or inspecting specifications.
+Parser.Path = {
+  parse: parsePathString,
+  format: formatPath,
+  wildcard: PJ_WILDCARD
+};
+Parser.WILDCARD = PJ_WILDCARD;
 
 // Override to implement your own number reviver.
 // Any value returned is treated as error and will interrupt parsing.

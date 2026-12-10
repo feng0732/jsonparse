@@ -265,7 +265,7 @@ proto.write = function (buffer) {
             break;
           default:
             this.tState = START;
-            var error = this.numberReviver(this.string);
+            var error = this.numberReviver(this.string, buffer, i);
             if (error){
               return error;
             }
@@ -406,14 +406,24 @@ proto.onToken = function (token, value) {
 
 // Override to implement your own number reviver.
 // Any value returned is treated as error and will interrupt parsing.
-proto.numberReviver = function (text) {
+proto.numberReviver = function (text, buffer, i) {
   var result = Number(text);
 
   if (isNaN(result)) {
     return this.charError(buffer, i);
   }
 
-  if ((text.match(/[0-9]+/) == text) && (result.toString() != text)) {
+  // Strip a leading minus before testing for a plain decimal integer. Without
+  // this the digit-only check (which is effectively anchored to the start of
+  // the literal) never matches negative literals, so they would fall through
+  // to the Number below and lose precision. Comparing the resulting Number
+  // back against the original signed text still detects exactly those literals
+  // that cannot be represented faithfully, so long positive and negative IDs
+  // are both emitted as strings. Negative zero is a genuine Number, though, so
+  // it is exempted rather than stringified.
+  var digits = text.charAt(0) === "-" ? text.slice(1) : text;
+  var isNegativeZero = result === 0 && text.charAt(0) === "-";
+  if ((digits.match(/[0-9]+/) == digits) && !isNegativeZero && (result.toString() != text)) {
     // Long string of digits which is an ID string and not valid and/or safe JavaScript integer Number
     this.onToken(STRING, text);
   } else {
